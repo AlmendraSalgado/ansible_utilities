@@ -1,0 +1,32 @@
+---
+- hosts: localhost
+  gather_facts: false
+    
+  tasks:
+    - name: Export projects from AAP 2.4
+      awx.awx.export:
+        projects: all
+        validate_certs: false
+        controller_host: "{{ controller_host }}"
+        controller_password: "{{ controller_password }}"
+        controller_username: "{{ controller_username }}"
+      register: projects_list
+
+    # - name: Load projects list from JSON file
+    #   set_fact:
+    #     projects_list: "{{ lookup('file', 'project_list.json') | from_json }}"
+
+    - name: Collect unique job template names
+      set_fact:
+        unique_job_template_names: >-
+          {{
+            projects_list
+            | map(attribute='job_templates')
+            | sum(start=[])
+            | map(attribute='name')
+            | list
+            | unique
+          }}
+    
+    - debug:
+        var: unique_job_template_names

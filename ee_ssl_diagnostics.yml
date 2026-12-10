@@ -1,0 +1,241 @@
+---
+- name: EE SSL / CA trust diagnostics
+  hosts: localhost
+  gather_facts: true
+  vars:
+    ssl_test_url: "https://voltdev.idacorp.local/connect/token"   # override via job template extra vars
+
+  tasks:
+    - name: Banner
+      ansible.builtin.debug:
+        msg: "=== EE SSL Diagnostics starting on {{ inventory_hostname }} ==="
+
+    - name: Collect certificate-related environment variables
+      ansible.builtin.shell: |
+        env | sort | grep -iE '^(SSL_|REQUESTS_|CURL_|PYTHONHTTPS|AWX_|ANSIBLE_)' || true
+      register: cert_env
+      changed_when: false
+
+    - name: Show certificate-related environment variables
+      ansible.builtin.debug:
+        var: cert_env.stdout_lines
+
+    - name: Check common CA bundle paths
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      register: ca_paths
+      loop:
+        - /etc/pki/tls/cert.pem
+        - /etc/pki/tls/certs/ca-bundle.crt
+        - /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
+        - /etc/ssl/certs/ca-certificates.crt
+        - /etc/pki/tls/anchors.pem
+      changed_when: false
+
+    - name: Show CA bundle path status
+      ansible.builtin.debug:
+        msg: "{{ item.item }} -> exists={{ item.stat.exists }} size={{ item.stat.size | default('n/a') }}"
+      loop: "{{ ca_paths.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: List custom CA anchors directory
+      ansible.builtin.shell: |
+        if [ -d /etc/pki/ca-trust/source/anchors ]; then
+          ls -la /etc/pki/ca-trust/source/anchors/
+        else
+          echo "Directory not found: /etc/pki/ca-trust/source/anchors"
+        fi
+      register: anchors_list
+      changed_when: false
+
+    - name: Show custom CA anchors
+      ansible.builtin.debug:
+        var: anchors_list.stdout_lines
+
+    - name: Count certificates in key bundle files
+      ansible.builtin.shell: |
+        for f in \
+          /etc/pki/tls/cert.pem \
+          /etc/pki/tls/certs/ca-bundle.crt \
+          /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
+        do
+          if [ -f "$f" ]; then
+            count=$(grep -c "BEGIN CERTIFICATE" "$f" || true)
+            echo "$f: $count cert(s)"
+          else
+            echo "$f: MISSING"
+          fi
+        done
+      register: cert_counts
+      changed_when: false
+
+    - name: Show certificate counts
+      ansible.builtin.debug:
+        var: cert_counts.stdout_lines
+
+    - name: Show PEM contents of custom anchors
+      ansible.builtin.shell: |
+        for f in /etc/pki/ca-trust/source/anchors/*; do
+          [ -f "$f" ] || continue
+          echo "===== $f ====="
+          openssl x509 -in "$f" -noout -subject -issuer -dates 2>/dev/null || cat "$f"
+          echo
+        done
+      register: anchor_details
+      changed_when: false
+      failed_when: false
+
+    - name: Display custom anchor certificate details
+      ansible.builtin.debug:
+        var: anchor_details.stdout_lines
+
+    - name: Check Python SSL-related packages
+      ansible.builtin.shell: |
+        python3 - <<'PY'
+        import sys
+        print("python:", sys.version.replace("\n", " "))
+
+        mods = ["ssl", "certifi", "requests", "urllib3"]
+        for m in mods:
+            try:
+                mod = __import__(m)
+                ver = getattr(mod, "__version__", "built-in")
+                print(f"{m}: {ver}")
+            except Exception as e:
+                print(f"{m}: NOT AVAILABLE ({e})")
+
+        try:
+            import certifi
+            print("certifi.where():", certifi.where())
+        except Exception:
+            pass
+
+        try:
+            import requests
+            print("requests.certs.where():", requests.certs.where())
+        except Exception as e:
+            print("requests.certs.where():", e)
+        PY
+      register: python_ssl_info
+      changed_when: false
+
+    - name: Show Python SSL info
+      ansible.builtin.debug:
+        var: python_ssl_info.stdout_lines
+
+    - name: Test Python requests default verify against target URL
+      when: ssl_test_url | length > 0
+      ansible.builtin.shell: |
+        python3 - <<'PY'
+        import os
+        import requests
+
+        url = "{{ ssl_test_url }}"
+        print("URL:", url)
+        print("REQUESTS_CA_BUNDLE:", os.environ.get("REQUESTS_CA_BUNDLE"))
+        print("SSL_CERT_FILE:", os.environ.get("SSL_CERT_FILE"))
+
+        try:
+            r = requests.get(url, timeout=20)
+            print("RESULT: SUCCESS")
+            print("STATUS:", r.status_code)
+        except Exception as e:
+            print("RESULT: FAILED")
+            print("ERROR:", repr(e))
+        PY
+      register: python_requests_test
+      changed_when: false
+      failed_when: false
+
+    - name: Show Python requests test result
+      when: ssl_test_url | length > 0
+      ansible.builtin.debug:
+        var: python_requests_test.stdout_lines
+
+    - name: Test curl against target URL
+      when: ssl_test_url | length > 0
+      ansible.builtin.shell: |
+        set -o pipefail
+        echo "URL: {{ ssl_test_url }}"
+        curl -vk --max-time 20 "{{ ssl_test_url }}" 2>&1 | tail -n 30
+      register: curl_test
+      changed_when: false
+      failed_when: false
+
+    - name: Show curl test result
+      when: ssl_test_url | length > 0
+      ansible.builtin.debug:
+        var: curl_test.stdout_lines
+
+    - name: OpenSSL s_client handshake and verify against target URL
+      when: ssl_test_url | length > 0
+      ansible.builtin.shell: |
+        python3 - <<'PY' > /tmp/ssl_host_port.txt
+        from urllib.parse import urlparse
+        u = urlparse("{{ ssl_test_url }}")
+        host = u.hostname
+        port = u.port or (443 if u.scheme == "https" else 80)
+        print(f"{host} {port}")
+        PY
+
+        read host port < /tmp/ssl_host_port.txt
+        echo "HOST: $host"
+        echo "PORT: $port"
+
+        echo "===== SERVER CERT CHAIN ====="
+        openssl s_client -connect "${host}:${port}" -servername "$host" -showcerts </dev/null 2>/dev/null \
+          | awk '/BEGIN CERTIFICATE/,/END CERTIFICATE/{print}'
+
+        echo "===== VERIFY WITH SYSTEM BUNDLE ====="
+        for bundle in \
+          /etc/pki/tls/cert.pem \
+          /etc/pki/tls/certs/ca-bundle.crt \
+          /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
+        do
+          if [ -f "$bundle" ]; then
+            echo "--- using $bundle ---"
+            openssl s_client -connect "${host}:${port}" -servername "$host" </dev/null 2>/dev/null \
+              | openssl verify -CAfile "$bundle" - 2>&1 || true
+          fi
+        done
+      register: openssl_test
+      changed_when: false
+      failed_when: false
+
+    - name: Show OpenSSL test result
+      when: ssl_test_url | length > 0
+      ansible.builtin.debug:
+        var: openssl_test.stdout_lines
+
+    - name: Check for stale RPM-era certificate paths in common locations
+      ansible.builtin.shell: |
+        for p in \
+          /etc/tower \
+          /var/lib/awx \
+          /etc/pki/tls/private \
+          /etc/ansible
+        do
+          if [ -d "$p" ]; then
+            echo "FOUND DIR: $p"
+            find "$p" -maxdepth 2 -type f \( -name '*.pem' -o -name '*.crt' -o -name '*.cer' \) 2>/dev/null || true
+          else
+            echo "MISSING DIR: $p"
+          fi
+        done
+      register: rpm_paths
+      changed_when: false
+
+    - name: Show RPM-era path check
+      ansible.builtin.debug:
+        var: rpm_paths.stdout_lines
+
+    - name: Final summary
+      ansible.builtin.debug:
+        msg:
+          - "=== SUMMARY ==="
+          - "If REQUESTS_CA_BUNDLE/SSL_CERT_FILE are empty -> EE not getting operator injection"
+          - "If anchors dir is empty -> bundle_cacert not mounted into EE"
+          - "If curl works but Python fails -> requests using wrong CA bundle"
+          - "If both fail in EE but work in task pod -> ee_extra_env/volume_mounts not applied"
+          - "If openssl verify fails with all bundles -> missing intermediate/root CA in secret"
